@@ -50,6 +50,7 @@
     | {buffer, pos_integer()}
     | {timeout, timeout()}
     | {reuseaddr, boolean()}
+    | {nodelay, boolean()}
     | list
     | binary
     | {binary, boolean()}
@@ -78,10 +79,13 @@
 %%              <li><b>active</b> Active mode (default: true)</li>
 %%              <li><b>buffer</b> Size of the receive buffer to use in active mode (default: 512)</li>
 %%              <li><b>binary</b> data is received as binaries (as opposed to lists)</li>
+%%              <li><b>nodelay</b> Disable Nagle's algorithm (default: false)</li>
 %%              <li><b>list</b> data is received as lists (default)</li>
 %%              <li><b>{reuseaddr, Boolean}</b> for listen, allow rebinding the local
 %%              port while previous connections from it are in TIME_WAIT, e.g. to
 %%              restart a server immediately (default: false)</li>
+%%              <li><b>{nodelay, Boolean}</b> disable Nagle's algorithm on the connected
+%%              socket, so small writes are sent immediately (default: false)</li>
 %%          </ul>
 %%
 %%          If the socket is connected in active mode, then the calling process
@@ -162,7 +166,9 @@ recv({?GEN_TCP_MONIKER, Socket, Module}, Length, Timeout) ->
 %% @returns a listening socket, which is appropriate for use in accept/1
 %% @doc     Create a server-side listening socket.
 %%
-%%          This function is currently unimplemented
+%%          `{nodelay, true}' disables Nagle's algorithm on subsequently accepted
+%%          sockets. The default is false. Settings are applied explicitly on
+%%          accept, and can be changed using `inet:setopts/2'.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec listen(Port :: inet:port_number(), Options :: [listen_option()]) ->
