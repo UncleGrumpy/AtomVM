@@ -20,23 +20,65 @@
 
 -module(http_server).
 
--export([start_server/2, reply/3, reply/4, parse_query_string/1]).
+-export([start_server/2, start_server/3, reply/3, reply/4, parse_query_string/1]).
 
 start_server(Port, Router) ->
-    case gen_tcp:listen(Port, [{reuseaddr, true}]) of
-        {ok, ListenSocket} ->
-            spawn(fun() -> accept(ListenSocket, Router) end);
-        Error ->
-            erlang:display(Error)
+    start_server(Port, Router, []).
+
+start_server(Port, Router, Options) ->
+    case parse_options(Options) of
+        {ok, Config} ->
+            case gen_tcp:listen(Port, Config) of
+                {ok, ListenSocket} ->
+                    spawn(fun() -> accept(ListenSocket, Router) end);
+                Error ->
+                    erlang:display(Error),
+                    Error
+            end;
+        OptError ->
+            OptError
     end.
+
+% Requests are served in active mode with list packets (see loop/1 and
+% parse_http/2), so `list` is always added to the options passed to
+% gen_tcp:listen/2 (the socket backend defaults to binary delivery), and
+% options selecting valid but unsupported gen_tcp options are rejected,
+% including binary mode (`binary` or `{binary, true}`) or passive mode
+% (any `{active, _}` other than `{active, true}`, e.g. `{active, false}`
+% or `{active, once}`).
+parse_options(Options) ->
+    parse_options(Options, {inet_backend, inet}, [list], []).
+
+parse_options([], Backend, Options, []) ->
+    {ok, [Backend | lists:reverse(Options)]};
+parse_options([], _Backend, _Options, Invalid) ->
+    {error, {unsupported, lists:reverse(Invalid)}};
+parse_options([binary | Tail], Backend, Options, Invalid) ->
+    parse_options(Tail, Backend, Options, [binary | Invalid]);
+parse_options([{binary, true} = Option | Tail], Backend, Options, Invalid) ->
+    parse_options(Tail, Backend, Options, [Option | Invalid]);
+parse_options([{mode, binary} = Option | Tail], Backend, Options, Invalid) ->
+    parse_options(Tail, Backend, Options, [Option | Invalid]);
+parse_options([{list, false} = Option | Tail], Backend, Options, Invalid) ->
+    parse_options(Tail, Backend, Options, [Option | Invalid]);
+parse_options([{active, true} = Option | Tail], Backend, Options, Invalid) ->
+    parse_options(Tail, Backend, [Option | Options], Invalid);
+parse_options([{active, _} = Option | Tail], Backend, Options, Invalid) ->
+    parse_options(Tail, Backend, Options, [Option | Invalid]);
+parse_options([{inet_backend, _} = Backend | Tail], _, Options, Invalid) ->
+    parse_options(Tail, Backend, Options, Invalid);
+parse_options([Option | Tail], Backend, Options, Invalid) ->
+    parse_options(Tail, Backend, [Option | Options], Invalid).
 
 accept(ListenSocket, Router) ->
     case gen_tcp:accept(ListenSocket) of
         {ok, _Socket} ->
             spawn(fun() -> accept(ListenSocket, Router) end),
             loop(Router);
-        Error ->
-            erlang:display(Error)
+        {error, Error} ->
+            gen_tcp:close(ListenSocket),
+            erlang:display(Error),
+            erlang:error(Error)
     end.
 
 loop(Router) ->
