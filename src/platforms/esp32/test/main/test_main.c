@@ -637,6 +637,23 @@ TEST_CASE("atomvm_smp_0", "[smp]")
 }
 #endif
 
+TEST_CASE("test_tcp_reuseaddr", "[test_run]")
+{
+    // The test uses listen-only semantics: no interface or IP address is
+    // required.  esp_netif_init() was called by network_driver_init at boot.
+    //
+    // The inet backend only supports {reuseaddr, true} where tcpip_callback_wait()
+    // is available (lwIP 2.2, ESP-IDF 5.4+); older ESP-IDF rejects the option with
+    // badarg.  The test reports which outcome it saw: 0 = option worked, 1 = option
+    // rejected.
+    term ret_value = avm_test_case("test_tcp_reuseaddr.beam");
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
+    TEST_ASSERT(term_to_int(ret_value) == 0);
+#else
+    TEST_ASSERT(term_to_int(ret_value) == 1);
+#endif
+}
+
 #if CONFIG_ETH_USE_OPENETH
 static volatile bool network_got_ip = false;
 
@@ -686,6 +703,36 @@ TEST_CASE("test_socket", "[test_run]")
     eth_stop(eth_netif);
 
     TEST_ASSERT(term_to_int(ret_value) == 0);
+}
+
+TEST_CASE("test_tcp_reuseaddr_net", "[test_run]")
+{
+    // Connected-socket {reuseaddr, true} case: a TCP connection is made over
+    // the loopback address, so the network is started like the other
+    // network-dependent tests.  As in test_tcp_reuseaddr, the inet backend
+    // only supports the option where tcpip_callback_wait() is available
+    // (ESP-IDF >= 5.4) and rejects it with badarg otherwise; the test reports
+    // which outcome it saw: 0 = option worked, 1 = option rejected.
+    ESP_LOGI(TAG, "Registering handler\n");
+    network_got_ip = false;
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &got_ip_event_handler, NULL));
+    ESP_LOGI(TAG, "Starting network\n");
+    esp_netif_t *eth_netif = eth_start();
+
+    while (!network_got_ip) {
+        vTaskDelay(1);
+    }
+
+    term ret_value = avm_test_case("test_tcp_reuseaddr_net.beam");
+
+    ESP_LOGI(TAG, "Stopping network\n");
+    eth_stop(eth_netif);
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
+    TEST_ASSERT(term_to_int(ret_value) == 0);
+#else
+    TEST_ASSERT(term_to_int(ret_value) == 1);
+#endif
 }
 
 TEST_CASE("test_ssl", "[test_run]")
