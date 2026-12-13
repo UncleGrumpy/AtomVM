@@ -52,9 +52,14 @@ loop(Router, OldStateAndData) ->
                     Conn = [{socket, Socket} | RequestData],
                     Method = proplists:get_value(method, Conn),
                     PathTokens = proplists:get_value(uri, Conn),
-                    {ok, Module} = find_route(Method, PathTokens, Router),
-                    {ok, _UpdatedConn} = Module:handle_req(Method, split(PathTokens), Conn),
-                    ok;
+                    case find_route(Method, PathTokens, Router) of
+                        {ok, Module} ->
+                            {ok, _UpdatedConn} = Module:handle_req(Method, split(PathTokens), Conn),
+                            ok;
+                        {error, 404} ->
+                            {ok, _ClosedConn} = reply(404, <<"Not Found">>, Conn),
+                            ok
+                    end;
                 {need_more, StateAndData} ->
                     loop(Router, StateAndData)
             end
@@ -123,6 +128,8 @@ send_reply(Socket, IOData) ->
 
 code_to_status_string(200) ->
     <<"200 OK">>;
+code_to_status_string(404) ->
+    <<"404 Not Found">>;
 code_to_status_string(Code) ->
     [erlang:integer_to_binary(Code), <<" NotOK">>].
 
