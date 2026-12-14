@@ -35,5 +35,31 @@ set(ERLANG_MODULES
     test_timer_manager
 )
 
+# Self-signed TLS test certificates (tests/certs/).  When present (provided
+# with server-side TLS support), they are packed into the test AVM under
+# test_http_server/priv/certs/ so the HTTPS test can reference them with
+# certfile/keyfile options resolved by the ssl module (atomvm:read_priv/2 on
+# AtomVM), and copied under the same relative path in the build directory so
+# the BEAM run of the suite (which executes from the build root and uses the
+# OTP ssl module) finds them at the same paths.
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/certs/server.pem AND EXISTS ${CMAKE_SOURCE_DIR}/tests/certs/server_key.pem)
+    set(TLS_TEST_CERTS_DIR ${CMAKE_CURRENT_BINARY_DIR}/test_http_server/priv/certs)
+    file(MAKE_DIRECTORY ${TLS_TEST_CERTS_DIR})
+    configure_file(${CMAKE_SOURCE_DIR}/tests/certs/server.pem ${TLS_TEST_CERTS_DIR}/server.pem COPYONLY)
+    configure_file(${CMAKE_SOURCE_DIR}/tests/certs/server_key.pem ${TLS_TEST_CERTS_DIR}/server_key.pem COPYONLY)
+
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/test_http_server/priv/certs)
+    configure_file(${CMAKE_SOURCE_DIR}/tests/certs/server.pem ${CMAKE_BINARY_DIR}/test_http_server/priv/certs/server.pem COPYONLY)
+    configure_file(${CMAKE_SOURCE_DIR}/tests/certs/server_key.pem ${CMAKE_BINARY_DIR}/test_http_server/priv/certs/server_key.pem COPYONLY)
+
+    # Relative paths are resolved by packbeam from the build directory of this
+    # CMakeLists, so the entries end up named test_http_server/priv/certs/... in
+    # the AVM, as atomvm:read_priv/2 expects.
+    set(pack_test_test_eavmlib_extra_files
+        test_http_server/priv/certs/server.pem
+        test_http_server/priv/certs/server_key.pem
+    )
+endif()
+
 pack_archive(test_eavmlib_lib ${ERLANG_MODULES})
 pack_test(test_eavmlib eavmlib avm_network estdlib etest)
