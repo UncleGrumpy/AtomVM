@@ -679,3 +679,84 @@ verification mode. See the build instructions for
 [Generic UNIX](./build-instructions.md#enabling-tls-13-on-generic-unix) and
 [ESP32](./build-instructions.md#enabling-tls-13-on-esp32), including the ESP32 stack
 size settings.
+
+## HTTP Server
+
+The `http_server` module (in `avm_network`) provides a minimal HTTP/1.1
+server. `start_server/2` serves plain HTTP over `gen_tcp` sockets (received
+in active mode, as `{tcp, Socket, Packet}` messages). Requests are routed to
+a handler module by the `Router`:
+
+```erlang
+Router = [{"*", my_handler, []}],
+{ok, Server, _Pid} = http_server:start_server(8080, Router).
+```
+
+The handler receives `(Method, PathTokens, Conn)` and replies with
+`http_server:reply/3,4`, where `Conn` carries the connection socket.
+`start_server` returns an opaque `Server` handle and the initial accept
+process; `http_server:stop(Server)` closes the listening socket, which makes
+the accept loop exit cleanly and releases the server's resources (including
+the TLS configuration of an HTTPS listener).
+
+### Listen Options
+
+`http_server:start_server/3` accepts a list of listen options forwarded to
+`gen_tcp:listen/2` (such as `{nodelay, true}`, `{reuseaddr, true}`, or
+`{inet_backend, socket}`):
+
+```erlang
+Router = [{"*", my_handler, []}],
+{ok, Server, _Pid} = http_server:start_server(8080, Router, [
+    {reuseaddr, true},
+    {nodelay, true}
+]).
+```
+
+Because plain HTTP connections are served in active mode with list packets,
+`list` is always passed to `gen_tcp:listen/2`, and options selecting binary
+mode (`binary`, `{binary, true}`, `{mode, binary}`, `{list, false}`) or
+non-active mode (any `{active, _}` other than `{active, true}`) are rejected
+with `{error, {unsupported, Invalid}}`.
+
+### HTTPS
+
+`http_server:start_server/3` serves HTTPS when `{ssl, [tls_server_option()]}`
+is included in the options list. The `ssl` options (along with any top-level
+socket options such as `{reuseaddr, Boolean}`) are passed to `ssl:listen/2`;
+connections are terminated with `ssl:transport_accept/1,2` +
+`ssl:handshake/1,2,3` and read passively with `ssl:recv/2` (see
+[TLS connections](#tls-connections)):
+
+```erlang
+Router = [{"*", my_handler, []}],
+{ok, Server, _Pid} = http_server:start_server(8443, Router, [
+    {reuseaddr, true},
+    {ssl, [
+        {certfile, "myapp/priv/certs/server.pem"},
+        {keyfile, "myapp/priv/certs/server_key.pem"}
+    ]}
+]),
+...
+ok = http_server:stop(Server).
+```
+
+Notes:
+
+- `certfile` / `keyfile` paths follow the same conventions as the `ssl`
+  module: relative `<app>/priv/<file>` paths are read from the packed AVM
+  data with `atomvm:read_priv/2`, and any other path is read from the file
+  system on platforms that have one.
+- `{verify, verify_none}` is the default on the server (client certificates
+  are not requested). Server-side TLS on embedded platforms requires
+  `-DSERVER_TLS_ENABLE=ON` at build time.
+- AtomVM clients must connect with `{active, false}` (TLS sockets are
+  passive; for example `ahttp_client:connect(https, "localhost", 8443,
+  [{active, false}, {verify, verify_none}])`).
+- Top-level socket options such as `{reuseaddr, Boolean}` (default `false`,
+  as in OTP) may be passed to `start_server/3` for both HTTP and HTTPS; with
+  `true`, the server can rebind its port while prior connections are still in
+  `TIME_WAIT`.
+- For HTTPS, `{active, _}` other than `{active, false}`, duplicate `{ssl, _}`,
+  or a non-list `{ssl, _}` value returns `{error, {unsupported, Invalid}}`.
+  With `{ssl, []}`, `ssl:listen/2` returns `{error, nooptions}`.
