@@ -28,11 +28,18 @@ test_chunk() ->
     Router = [
         {"*", ?MODULE, []}
     ],
-    Pid = http_server:start_server(8080, Router),
-    {ok, Conn} = connect_client(5),
-    {ok, Conn2, _Ref} = ahttp_client:request(Conn, <<"GET">>, <<"/">>, [], undefined),
-    ok = loop_passive(Conn2, []),
-    exit(Pid, kill),
+    {ok, Server, _Pid} = http_server:start_server(8080, Router),
+    try
+        {ok, Conn} = connect_client(5),
+        try
+            {ok, Conn2, _Ref} = ahttp_client:request(Conn, <<"GET">>, <<"/">>, [], undefined),
+            ok = loop_passive(Conn2, [])
+        after
+            ahttp_client:close(Conn)
+        end
+    after
+        ok = http_server:stop(Server)
+    end,
     ok.
 
 connect_client(Retries) when Retries > 0 ->
