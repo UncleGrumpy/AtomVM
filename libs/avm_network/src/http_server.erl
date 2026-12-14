@@ -20,23 +20,43 @@
 
 -module(http_server).
 
--export([start_server/2, reply/3, reply/4, parse_query_string/1]).
+-export([start_server/2, stop/1, reply/3, reply/4, parse_query_string/1]).
 
 start_server(Port, Router) ->
     case gen_tcp:listen(Port, []) of
         {ok, ListenSocket} ->
-            spawn(fun() -> accept(ListenSocket, Router) end);
+            {ok, ListenSocket, spawn(fun() -> accept(ListenSocket, Router) end)};
         Error ->
-            erlang:display(Error)
+            erlang:display(Error),
+            Error
     end.
 
+%% @doc Stop an HTTP server started with start_server/2.
+%%
+%% Closes the listening socket, which causes the accept loop to return
+%% {error, closed} and exit, releasing the server's resources.  Established
+%% connections are not affected.
+stop(ListenSocket) ->
+    gen_tcp:close(ListenSocket).
+
 accept(ListenSocket, Router) ->
-    case gen_tcp:accept(ListenSocket) of
+    try gen_tcp:accept(ListenSocket) of
         {ok, _Socket} ->
             spawn(fun() -> accept(ListenSocket, Router) end),
             loop(Router);
-        Error ->
-            erlang:display(Error)
+        {error, closed} ->
+            % The listener was closed with stop/1: exit quietly.
+            ok;
+        {error, Error} ->
+            gen_tcp:close(ListenSocket),
+            erlang:display(Error),
+            erlang:error(Error)
+    catch
+        exit:{normal, _} ->
+            % gen_tcp_socket stops normally on close/1 while accept is pending.
+            ok;
+        exit:{noproc, _} ->
+            ok
     end.
 
 loop(Router) ->

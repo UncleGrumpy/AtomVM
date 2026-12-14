@@ -41,8 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the `espnow` module on ESP32 (opt-in with `CONFIG_AVM_ENABLE_ESPNOW=y`): ESP-NOW frames to
   a peer or broadcast, on the WiFi radio owned by the `network` driver, so ESP-NOW keeps working
   across `network:start/1` and `network:stop/0`
+- Added `http_server:stop/1` to close the listening socket and shut down an HTTP server cleanly
 
 ### Changed
+- `http_server:start_server/2` now returns `{ok, Server, Pid}` (or `{error, Reason}`) instead of a
+  bare `Pid`; pass `Server` to `http_server:stop/1` to stop the server
 - With BSD sockets (generic_unix, ESP32), `socket:connect/2` returns the reason a connect failed,
   as OTP does (`{error, econnrefused}`, `{error, etimedout}`, `{error, ehostunreach}`...), instead
   of `{error, closed}`. On ESP32, Wi-Fi down gives `{error, ehostunreach}`, and a refused port gives
