@@ -237,6 +237,9 @@ test_server_tls() ->
             ok = test_server_transport_accept_timeout(),
             ok = test_server_nodelay(),
             ok = test_mode_list(),
+            ok = test_active(),
+            ok = test_active_once(),
+            ok = test_active_setopts_false(),
             ok = test_server_reuseaddr_time_wait(),
             ok = test_server_bad_option(),
             ok = test_server_bad_socket_options(),
@@ -585,6 +588,152 @@ test_mode_list() ->
     {ok, "pong"} = ssl:recv(HandshakenSocket2, 4),
     ok = assert_client_result(),
     ok = ssl:close(HandshakenSocket2),
+    ok = ssl:close(ListenSocket),
+    ok.
+
+%% With the {active, true} option, application data is delivered to the
+%% process of the handshake as {ssl, Socket, Data} messages, and the end of
+%% the connection as {ssl_closed, Socket}, as in OTP.  The messages carry
+%% the data in the representation of the mode of the socket, here byte
+%% lists, and recv/2 on an active socket returns {error, einval}.
+test_active() ->
+    Port = 18465,
+    {ok, ListenSocket} = ssl:listen(Port, server_options() ++ [{active, true}, {mode, list}]),
+    Parent = self(),
+    spawn(fun() ->
+        Result =
+            try
+                {ok, ClientSocket} = ssl:connect(
+                    {127, 0, 0, 1},
+                    Port,
+                    [{verify, verify_none}, {active, false}, {binary, true}]
+                ),
+                ok = ssl:send(ClientSocket, <<"ping">>),
+                {ok, <<"pong">>} = ssl:recv(ClientSocket, 4),
+                ok = ssl:close(ClientSocket),
+                ok
+            catch
+                Class:Reason:Stacktrace ->
+                    {error, {Class, Reason, Stacktrace}}
+            end,
+        Parent ! {client_result, Result}
+    end),
+    {ok, ServerSocket0} = ssl:transport_accept(ListenSocket, 5000),
+    {ok, ServerSocket} = ssl:handshake(ServerSocket0, 5000),
+    receive
+        {ssl, ServerSocket, "ping"} -> ok
+    after 5000 ->
+        error(active_ping_timeout)
+    end,
+    {error, einval} = ssl:recv(ServerSocket, 0),
+    ok = ssl:send(ServerSocket, <<"pong">>),
+    ok = assert_client_result(),
+    receive
+        {ssl_closed, ServerSocket} -> ok
+    after 5000 ->
+        error(active_closed_timeout)
+    end,
+    ok = ssl:close(ServerSocket),
+    %% Operations on a closed socket return closed results instead of
+    %% crashing, and close/1 is idempotent.
+    {error, closed} = ssl:send(ServerSocket, <<"ping">>),
+    {error, closed} = ssl:recv(ServerSocket, 0),
+    ok = ssl:close(ServerSocket),
+    ok = ssl:close(ListenSocket),
+    ok.
+
+%% With {active, once}, exactly one message is delivered per {active, once},
+%% as in OTP: ssl:setopts/2 arms the delivery of the next message again.
+test_active_once() ->
+    Port = 18466,
+    {ok, ListenSocket} = ssl:listen(Port, server_options() ++ [{active, once}]),
+    Parent = self(),
+    spawn(fun() ->
+        Result =
+            try
+                {ok, ClientSocket} = ssl:connect(
+                    {127, 0, 0, 1},
+                    Port,
+                    [{verify, verify_none}, {active, false}]
+                ),
+                timer:sleep(100),
+                ok = ssl:send(ClientSocket, <<"one">>),
+                timer:sleep(100),
+                ok = ssl:send(ClientSocket, <<"two">>),
+                ok = ssl:close(ClientSocket),
+                ok
+            catch
+                Class:Reason:Stacktrace ->
+                    {error, {Class, Reason, Stacktrace}}
+            end,
+        Parent ! {client_result, Result}
+    end),
+    {ok, ServerSocket0} = ssl:transport_accept(ListenSocket, 5000),
+    {ok, ServerSocket} = ssl:handshake(ServerSocket0, 5000),
+    receive
+        {ssl, ServerSocket, <<"one">>} -> ok
+    after 5000 ->
+        error(active_once_timeout)
+    end,
+    receive
+        {ssl, ServerSocket, _Unexpected} -> error(active_once_extra_message)
+    after 300 -> ok
+    end,
+    ok = ssl:setopts(ServerSocket, [{active, once}]),
+    receive
+        {ssl, ServerSocket, <<"two">>} -> ok
+    after 5000 ->
+        error(active_once_second_timeout)
+    end,
+    ok = assert_client_result(),
+    ok = ssl:close(ServerSocket),
+    ok = ssl:close(ListenSocket),
+    ok.
+
+%% Switching to {active, false} stops the delivery of messages, and the
+%% application data of the connection is returned by recv/2 again.  The end
+%% of the connection is not delivered as a message in passive mode.
+test_active_setopts_false() ->
+    Port = 18467,
+    {ok, ListenSocket} = ssl:listen(Port, server_options() ++ [{active, true}]),
+    Parent = self(),
+    spawn(fun() ->
+        Result =
+            try
+                {ok, ClientSocket} = ssl:connect(
+                    {127, 0, 0, 1},
+                    Port,
+                    [{verify, verify_none}, {active, false}]
+                ),
+                timer:sleep(100),
+                ok = ssl:send(ClientSocket, <<"one">>),
+                timer:sleep(100),
+                ok = ssl:send(ClientSocket, <<"two">>),
+                timer:sleep(100),
+                ok = ssl:close(ClientSocket),
+                ok
+            catch
+                Class:Reason:Stacktrace ->
+                    {error, {Class, Reason, Stacktrace}}
+            end,
+        Parent ! {client_result, Result}
+    end),
+    {ok, ServerSocket0} = ssl:transport_accept(ListenSocket, 5000),
+    {ok, ServerSocket} = ssl:handshake(ServerSocket0, 5000),
+    receive
+        {ssl, ServerSocket, <<"one">>} -> ok
+    after 5000 ->
+        error(active_timeout)
+    end,
+    ok = ssl:setopts(ServerSocket, [{active, false}]),
+    {ok, <<"two">>} = ssl:recv(ServerSocket, 3),
+    receive
+        {ssl_closed, ServerSocket} -> error(active_setopts_false_message)
+    after 300 -> ok
+    end,
+    {error, closed} = ssl:recv(ServerSocket, 0),
+    ok = assert_client_result(),
+    ok = ssl:close(ServerSocket),
     ok = ssl:close(ListenSocket),
     ok.
 

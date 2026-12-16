@@ -26,29 +26,35 @@
 %% handshake/1,2,3), and the x509_crt_parse/1 and pk_parse_key/2 extensions
 %% (which exist because AtomVM has no public_key module).
 %%
-%% <em><b>Socket mode limitation.</b></em> TLS sockets are always passive.
-%% Active mode is not supported:
-%% <ul>
-%%     <li>{active, true} is never accepted: ssl:connect/3 requires
-%%     {active, false}, and ssl:listen/2 rejects {active, true} with
-%%     {error, {options, {active, true}}} (the {active, false} option is
-%%     accepted as a no-op, as TLS sockets on AtomVM are always
-%%     passive).</li>
-%%     <li>No messages are ever delivered: there are no {ssl, Socket, Data},
-%%     {ssl_closed, Socket} or {ssl_error, Socket, Reason} messages.</li>
-%%     <li>Data is read synchronously with ssl:recv/2, which returns
-%%     {ok, Data} or {error, Reason}. Data is a byte list by default, as in
-%%     OTP, and a binary with the binary, {mode, binary} or {binary, true}
-%%     options (the mode of the socket is fixed when it is created, as
-%%     AtomVM has no ssl:setopts/2).</li>
-%% </ul>
+%% <em><b>Socket modes.</b></em> TLS sockets are passive by default: data is
+%% read synchronously with ssl:recv/2, which returns {ok, Data} or
+%% {error, Reason}.  Data is a byte list by default, as in OTP, and a binary
+%% with the binary, {mode, binary} or {binary, true} options (the mode of
+%% the socket is fixed when it is created, as ssl:setopts/2 only switches
+%% the active mode).  Unlike OTP, where active mode is the default, sockets are
+%% passive unless {active, true} or {active, once} is given.
 %%
-%% This is an architectural constraint: the mbedTLS context is bound directly
-%% to the underlying socket with synchronous send/recv callbacks, and AtomVM
-%% has no per-connection process (unlike OTP's ssl_connection process) to
-%% translate socket events into TLS events. In active mode, raw encrypted
-%% bytes would be delivered to the process mailbox as {tcp, ...} messages
-%% instead of reaching the mbedTLS read path.
+%% Active mode is supported as well, and is requested with the {active,
+%% true} and {active, once} options of ssl:connect/3 and ssl:listen/2 (or
+%% with ssl:setopts/2 on sockets created with {active, ...}): application
+%% data is delivered to the process that created the socket as
+%% {ssl, Socket, Data} messages, one per TLS record, while {ssl_closed,
+%% Socket} and {ssl_error, Socket, Reason} messages report the end of the
+%% connection.  As in OTP, recv/2 requires passive mode (it returns
+%% {error, einval} otherwise) and exactly one message is delivered per
+%% {active, once}.  Unlike OTP, {active, N} counts are not supported,
+%% ownership cannot be transferred (there is no ssl:controlling_process/2),
+%% and the owner of a socket is the process that created it: when that
+%% process dies, the connection is closed.
+%%
+%% <em><b>How active mode is implemented.</b></em> The mbedTLS context is
+%% bound directly to the underlying socket with synchronous send/recv
+%% callbacks, so raw encrypted bytes would reach the process mailbox as
+%% {tcp, ...} messages if the underlying socket were active, instead of
+%% reaching the mbedTLS read path.  Active TLS sockets are therefore backed
+%% by a per-connection process (see ssl_connection), which owns all access
+%% to the context: passive sockets have no such process and keep the direct,
+%% single-process access of the ssl module.
 %% @end
 %%-----------------------------------------------------------------------------
 -module(ssl).
@@ -61,6 +67,7 @@
     send/2,
     recv/2,
     listen/2,
+    setopts/2,
     transport_accept/1,
     transport_accept/2,
     handshake/1,
@@ -118,8 +125,10 @@
 -type filename_all() :: filename() | unicode:chardata().
 
 %% An opaque socket.  A connected TLS socket is a {sslcontext(), socket(),
-%% mode()} tuple, where the mode selects the representation recv/2 returns.
-%% The two other shapes are internal to the server API:
+%% mode(), manager_pid()} tuple, where the mode selects the representation
+%% recv/2 returns and the manager pid is the process of the connection of an
+%% active TLS socket (see the module documentation), or undefined for
+%% passive sockets.  The two other shapes are internal to the server API:
 %%   - {listen, sslconfig(), [tls_server_option()], socket()} is a listening
 %%     socket from listen/2,
 %%   - {handshake, sslconfig(), [tls_server_option()], socket()} is an
@@ -128,7 +137,7 @@
 %% The options given to listen/2 travel with both, as handshake/3 merges its
 %% own options with them.
 -opaque sslsocket() ::
-    {sslcontext(), socket:socket(), mode()}
+    {sslcontext(), socket:socket(), mode(), manager_pid()}
     | {listen, sslconfig(), [tls_server_option()], socket:socket()}
     | {handshake, sslconfig(), [tls_server_option()], socket:socket()}.
 
@@ -152,10 +161,21 @@
 %% {binary, true} options.
 -type mode() :: binary | list.
 
+%% The active mode of a TLS socket: with true, application data is delivered
+%% to the owner as {ssl, Socket, Data} messages; with once, exactly one
+%% message is delivered per {active, once}; with false, data is read with
+%% recv/2.  {active, N} counts are not supported.
+-type active_mode() :: true | false | once.
+
+%% The process of the connection of an active TLS socket, or undefined for
+%% passive sockets (see the module documentation).
+-type manager_pid() :: pid() | undefined.
+
 -type socket_option() ::
     gen_tcp:connect_option()
     | gen_tcp:listen_option()
-    | {mode, mode()}.
+    | {mode, mode()}
+    | {active, active_mode()}.
 -type tls_client_option() :: client_option() | socket_option().
 -type client_option() ::
     {server_name_indication, sni()} | {verify, verify_none}.
@@ -165,21 +185,22 @@
 %%   - the certificate options (certfile, keyfile, password, cert, key),
 %%   - the client certificate options (cacerts, cacertfile, verify,
 %%     fail_if_no_peer_cert),
-%%   - the socket options {active, false}, {binary, Boolean}, binary, list,
+%%   - the socket options {active, Active}, binary, list, {binary, Boolean},
 %%     {mode, Mode}, {reuseaddr, Boolean} and {nodelay, Boolean}.
 %% Unsupported options make listen/2 and handshake/3 return
 %% {error, {options, Option}}.
 -type tls_server_option() :: server_option() | common_option() | server_socket_option().
 
-%% The socket options of listen/2.  TLS sockets are always passive, so
-%% {active, false} is accepted as a no-op.  The binary, list, {binary,
-%% Boolean} and {mode, Mode} options select whether recv/2 returns binaries
-%% or byte lists (default list, matching OTP).  {reuseaddr, Boolean}
-%% controls SO_REUSEADDR before bind (default false, matching OTP) and
-%% {nodelay, Boolean} disables Nagle's algorithm (TCP_NODELAY) on each
+%% The socket options of listen/2.  The {active, Active} option selects
+%% whether application data of accepted sockets is delivered as messages
+%% (see the module documentation).  The binary, list, {binary, Boolean} and
+%% {mode, Mode} options select whether recv/2 and the delivered data are
+%% binaries or byte lists (default list, matching OTP).  {reuseaddr,
+%% Boolean} controls SO_REUSEADDR before bind (default false, matching OTP)
+%% and {nodelay, Boolean} disables Nagle's algorithm (TCP_NODELAY) on each
 %% accepted socket (default false, matching OTP).
 -type server_socket_option() ::
-    {active, false}
+    {active, active_mode()}
     | binary
     | list
     | {binary, boolean()}
@@ -254,10 +275,11 @@ terminate(_Reason, _State) ->
 
 %% @doc Connects to a TLS server and performs the TLS handshake.
 %%
-%% The socket is passive: the {active, false} option is required (see the
-%% module documentation for the socket mode limitation). Data is received
-%% with recv/2, which returns byte lists by default, as in OTP, and binaries
-%% with the binary, {mode, binary} or {binary, true} options.
+%% The socket is passive unless the {active, true} or {active, once} option
+%% is given (see the module documentation for the socket modes). Passive
+%% sockets receive data with recv/2, which returns byte lists by default, and
+%% binaries with the binary, {mode, binary} or {binary, true} options;
+%% active sockets receive it as {ssl, Socket, Data} messages.
 -spec connect(Host :: host(), Port :: inet:port_number(), TLSOptions :: [tls_client_option()]) ->
     {ok, sslsocket()} | {error, reason()}.
 connect(Hostname, Port, TLSOptions) when
@@ -301,11 +323,21 @@ connect(Addr, Port, TLSOptions) when
 -spec connect(Socket :: socket:socket(), TLSOptions :: [tls_client_option()]) ->
     {ok, sslsocket()} | {error, reason()}.
 connect(Socket, TLSOptions) ->
+    case active_option(TLSOptions) of
+        {ok, Active} ->
+            connect1(Socket, TLSOptions, Active);
+        {error, _Reason} = Error ->
+            ok = socket:close(Socket),
+            Error
+    end.
+
+%% @private Complete the connection of a client socket.  Active is the
+%% {active, ...} option of the options, none when there is none.
+connect1(Socket, TLSOptions, Active) ->
     SSLContext = ?MODULE:nif_init(),
     ok = ?MODULE:nif_set_bio(SSLContext, Socket),
     SSLConfig = ?MODULE:nif_config_init(),
     ok = ?MODULE:nif_config_defaults(SSLConfig, client, stream),
-    {active, false} = proplists:lookup(active, TLSOptions),
     process_options(SSLContext, SSLConfig, TLSOptions),
     CtrDrbg = gen_server:call(?MODULE, get_ctr_drbg),
     ok = ?MODULE:nif_conf_rng(SSLConfig, CtrDrbg),
@@ -313,10 +345,32 @@ connect(Socket, TLSOptions) ->
     Mode = mode_option(TLSOptions),
     case handshake_loop(SSLContext, Socket) of
         {ok, SSLContext, Socket} ->
-            {ok, {SSLContext, Socket, Mode}};
+            case start_connection(self(), Active, SSLContext, Socket, Mode) of
+                {ok, SslSocket} ->
+                    {ok, SslSocket};
+                {error, Reason} ->
+                    ok = socket:close(Socket),
+                    {error, Reason}
+            end;
         {error, _Reason} = Error ->
             Error
     end.
+
+%% @private Start the connection process of an active TLS socket, or return
+%% the socket tuple of a passive one.  Active TLS sockets are read by a
+%% connection process (see ssl_connection), which delivers application data
+%% to Owner as {ssl, Socket, Data} messages.
+-spec start_connection(
+    Owner :: pid(),
+    Active :: none | true | once,
+    SSLContext :: sslcontext(),
+    Socket :: socket:socket(),
+    Mode :: mode()
+) -> {ok, sslsocket()} | {error, reason()}.
+start_connection(_Owner, none, SSLContext, Socket, Mode) ->
+    {ok, {SSLContext, Socket, Mode, undefined}};
+start_connection(Owner, Active, SSLContext, Socket, Mode) ->
+    ssl_connection:start(Owner, SSLContext, Socket, Mode, Active).
 
 handshake_loop(SSLContext, Socket) ->
     handshake_loop(SSLContext, Socket, infinity).
@@ -392,7 +446,7 @@ process_options(SSLContext, SSLConfig, [{mode, Mode} | Tail]) when
     Mode =:= binary; Mode =:= list
 ->
     process_options(SSLContext, SSLConfig, Tail);
-process_options(SSLContext, SSLConfig, [{active, false} | Tail]) ->
+process_options(SSLContext, SSLConfig, [{active, _Active} | Tail]) ->
     process_options(SSLContext, SSLConfig, Tail).
 
 -spec close(sslsocket()) -> ok.
@@ -402,7 +456,9 @@ close({listen, _SSLConfig, _ListenOptions, ListenSocket}) ->
 close({handshake, _SSLConfig, _ListenOptions, AcceptSocket}) ->
     ok = socket:close(AcceptSocket),
     ok;
-close({SSLContext, Socket, _Mode}) ->
+close({_SSLContext, _Socket, _Mode, ManagerPid}) when is_pid(ManagerPid) ->
+    ssl_connection:close(ManagerPid);
+close({SSLContext, Socket, _Mode, undefined}) ->
     _ = close_notify_loop(SSLContext, Socket),
     ok = socket:close(Socket),
     ok.
@@ -445,7 +501,11 @@ close_notify_loop(SSLContext, Socket) ->
 -spec send(Socket :: sslsocket(), Data :: iodata()) -> ok | {error, reason()}.
 send(SSLSocket, IOList) when is_list(IOList) ->
     send(SSLSocket, iolist_to_binary(IOList));
-send({SSLContext, Socket, _Mode} = SSLSocket, Binary) ->
+send({_SSLContext, _Socket, _Mode, ManagerPid}, Binary) when is_pid(ManagerPid) ->
+    %% Active TLS sockets funnel every access to the context through their
+    %% connection process (see ssl_connection).
+    ssl_connection:send(ManagerPid, Binary);
+send({SSLContext, Socket, _Mode, undefined} = SSLSocket, Binary) ->
     case ?MODULE:nif_write(SSLContext, Binary) of
         ok ->
             ok;
@@ -480,13 +540,16 @@ send({SSLContext, Socket, _Mode} = SSLSocket, Binary) ->
 %% @doc Receives TLS application data (see the OTP ssl:recv/2 documentation).
 %%
 %% TLS sockets are passive: data is received synchronously with this
-%% function, as a list of bytes by default, as in OTP, or as a binary when
-%% the socket was created with the binary, {mode, binary} or {binary, true}
-%% options. No {ssl, Socket, Data} messages are ever delivered (see the
-%% module documentation for the socket mode limitation).
+%% function, as a list of bytes by default, or as a binary when the socket
+%% was created with the binary, {mode, binary} or {binary, true} options.
+%% recv/2 requires
+%% passive mode: on a socket created with {active, true} or {active, once}
+%% it returns {error, einval}.
 -spec recv(Socket :: sslsocket(), Length :: non_neg_integer()) ->
     {ok, binary() | list()} | {error, reason()}.
-recv({SSLContext, Socket, Mode}, Length) ->
+recv({_SSLContext, _Socket, _Mode, ManagerPid}, Length) when is_pid(ManagerPid) ->
+    ssl_connection:recv(ManagerPid, Length);
+recv({SSLContext, Socket, Mode, undefined}, Length) ->
     recv0(SSLContext, Socket, Mode, Length, Length, []).
 
 recv0(_SSLContext, _Socket, Mode, Length, 0, Acc) when Length > 0 ->
@@ -533,6 +596,49 @@ recv_data(binary, Acc) ->
     list_to_binary(lists:reverse(Acc));
 recv_data(list, Acc) ->
     binary_to_list(list_to_binary(lists:reverse(Acc))).
+
+%% @doc Sets options of a connected TLS socket (see the OTP ssl:setopts/2
+%% documentation).
+%%
+%% Only the {active, true}, {active, once} and {active, false} options are
+%% supported, switching the active mode of sockets that were created with an
+%% {active, ...} option (see the module documentation for the message
+%% semantics).  Sockets created without an {active, ...} option have no
+%% connection process and cannot be switched to active mode: they return
+%% {error, not_supported}.  As in OTP, an option overrides an earlier one of
+%% the same list.
+-spec setopts(Socket :: sslsocket(), Options :: [{active, active_mode()}]) ->
+    ok | {error, reason()}.
+setopts({_SSLContext, _Socket, _Mode, ManagerPid}, Options) when is_pid(ManagerPid) ->
+    case setopts_active(Options, none) of
+        {ok, Active} ->
+            ssl_connection:setopts(ManagerPid, Active);
+        {error, _Reason} = Error ->
+            Error
+    end;
+setopts({_SSLContext, _Socket, _Mode, undefined}, _Options) ->
+    {error, not_supported};
+setopts({listen, _SSLConfig, _ListenOptions, _ListenSocket}, _Options) ->
+    {error, not_supported};
+setopts({handshake, _SSLConfig, _ListenOptions, _AcceptSocket}, _Options) ->
+    {error, not_supported}.
+
+%% @private Collect the {active, ...} option of a setopts/2 list, applied in
+%% order so that the last occurrence wins.
+setopts_active([], Active) ->
+    {ok, Active};
+setopts_active([{active, Active} | Tail], _Active) when
+    Active =:= true; Active =:= false; Active =:= once
+->
+    setopts_active(
+        Tail,
+        case Active of
+            false -> none;
+            Other -> Other
+        end
+    );
+setopts_active([Option | _Tail], _Active) ->
+    {error, {options, Option}}.
 
 %% @private Wait until the socket is writable, however long it takes.
 -spec wait_write(Socket :: socket:socket()) -> ok | {error, reason()}.
@@ -583,12 +689,12 @@ wait_write(Socket, Timeout) ->
 %% @equiv listen(Port, Options)
 %% @doc Creates an SSL listen socket (see the OTP ssl:listen/2 documentation).
 %%
-%% TLS sockets are always passive: {active, true} is rejected with
-%% {error, {options, {active, true}}}, while {active, false} is accepted as
-%% a no-op (see the module documentation for the socket mode limitation).
-%% Accepted and handshaken sockets are read with recv/2, which returns
-%% byte lists by default, as in OTP, and binaries with the binary,
-%% {mode, binary} or {binary, true} options.
+%% Accepted sockets are passive by default, and are read with recv/2, which
+%% returns byte lists by default, and binaries with the binary, {mode, binary}
+%% or {binary, true} options.  With the {active, true} or {active, once}
+%% option, application data of each accepted socket is delivered as
+%% {ssl, Socket, Data} messages to the caller of handshake/1,2,3 after the
+%% handshake (see the module documentation for the socket modes).
 %%
 %% The supported options are a subset of the OTP ones: certfile, keyfile and
 %% password to load the certificate and the key of the server, cert and key
@@ -730,6 +836,31 @@ mode_option([{mode, Mode} | Tail], _Mode) when Mode =:= binary; Mode =:= list ->
 mode_option([_Option | Tail], Mode) ->
     mode_option(Tail, Mode).
 
+%% @private The {active, ...} value of the given options, passive (none) by
+%% default.  As in server_options/1, the last occurrence wins, and an
+%% unsupported value is an error.
+-spec active_option(Options :: [tls_client_option()]) ->
+    {ok, none | true | once} | {error, {options, any()}}.
+active_option(Options) ->
+    active_option(Options, none).
+
+active_option([], Active) ->
+    {ok, Active};
+active_option([{active, Active} | Tail], _Active) when
+    Active =:= true; Active =:= false; Active =:= once
+->
+    active_option(
+        Tail,
+        case Active of
+            false -> none;
+            Other -> Other
+        end
+    );
+active_option([{active, BadActive} | _Tail], _Active) ->
+    {error, {options, {active, BadActive}}};
+active_option([_Option | Tail], Active) ->
+    active_option(Tail, Active).
+
 %% @equiv handshake(HsSocket, infinity)
 %% @doc Performs the TLS server-side handshake (see the OTP
 %% ssl:handshake/1,2,3 documentation).
@@ -772,7 +903,7 @@ handshake(HsSocket, Options) when is_list(Options) ->
     SslSocket :: sslsocket(),
     Reason :: reason().
 handshake({handshake, SSLConfig, ListenOptions, AcceptSocket}, [], Timeout) ->
-    handshake0(SSLConfig, AcceptSocket, mode_option(ListenOptions), Timeout);
+    handshake0(SSLConfig, AcceptSocket, ListenOptions, Timeout);
 handshake({handshake, _SSLConfig, ListenOptions, AcceptSocket}, Options, Timeout) when
     is_list(Options)
 ->
@@ -780,9 +911,7 @@ handshake({handshake, _SSLConfig, ListenOptions, AcceptSocket}, Options, Timeout
         {ok, ServerOptions} ->
             case server_config(ServerOptions) of
                 {ok, SSLConfig} ->
-                    handshake0(
-                        SSLConfig, AcceptSocket, mode_option(ListenOptions ++ Options), Timeout
-                    );
+                    handshake0(SSLConfig, AcceptSocket, ListenOptions ++ Options, Timeout);
                 {error, _Reason} = Error ->
                     close_socket(AcceptSocket),
                     Error
@@ -793,14 +922,32 @@ handshake({handshake, _SSLConfig, ListenOptions, AcceptSocket}, Options, Timeout
     end.
 
 %% @private Perform the handshake with the configuration SSLConfig.  The
-%% mode of the returned socket selects the representation recv/2 returns.
-handshake0(SSLConfig, AcceptSocket, Mode, Timeout) ->
+%% mode of the returned socket selects the representation recv/2 returns,
+%% and with the {active, true} or {active, once} option of the options, a
+%% connection process delivers application data to the caller after the
+%% handshake.
+handshake0(SSLConfig, AcceptSocket, Options, Timeout) ->
     SSLContext = ?MODULE:nif_init(),
     ok = ?MODULE:nif_set_bio(SSLContext, AcceptSocket),
     ok = ?MODULE:nif_setup(SSLContext, SSLConfig),
     case handshake_loop(SSLContext, AcceptSocket, Timeout) of
         {ok, SSLContext, AcceptSocket} ->
-            {ok, {SSLContext, AcceptSocket, Mode}};
+            Mode = mode_option(Options),
+            case active_option(Options) of
+                {ok, none} ->
+                    {ok, {SSLContext, AcceptSocket, Mode, undefined}};
+                {ok, Active} ->
+                    case ssl_connection:start(self(), SSLContext, AcceptSocket, Mode, Active) of
+                        {ok, Pid} ->
+                            {ok, {SSLContext, AcceptSocket, Mode, Pid}};
+                        {error, Reason} ->
+                            close_socket(AcceptSocket),
+                            {error, Reason}
+                    end;
+                {error, _Reason} = Error ->
+                    close_socket(AcceptSocket),
+                    Error
+            end;
         {error, _Reason} = Error ->
             Error
     end.
@@ -888,8 +1035,13 @@ server_options([{reuseaddr, ReuseAddr} | Tail], ServerOptions) when is_boolean(R
 %% listen/2, as the configuration they travel with is unavailable there.
 server_options([{nodelay, NoDelay} | Tail], ServerOptions) when is_boolean(NoDelay) ->
     server_options(Tail, ServerOptions);
-%% The socket is passive in any case: {active, false} is a no-op.
-server_options([{active, false} | Tail], ServerOptions) ->
+%% The {active, Active} option selects whether application data is
+%% delivered as messages.  It is only validated here: it is applied to the
+%% socket by handshake/1,2,3, which reads it from the options given to
+%% listen/2, as the parsed options do not travel with the accepted socket.
+server_options([{active, Active} | Tail], ServerOptions) when
+    Active =:= true; Active =:= false; Active =:= once
+->
     server_options(Tail, ServerOptions);
 %% {mode, Mode}, binary, list and {binary, Boolean} only select the
 %% representation recv/2 returns.  They are only validated here: the mode is
