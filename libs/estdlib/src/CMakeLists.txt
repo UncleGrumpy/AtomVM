@@ -75,6 +75,7 @@ set(ERLANG_MODULES
     socket_dist
     socket_dist_controller
     ssl
+    ssl_connection
     string
     timer
     unicode
